@@ -1,0 +1,16 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "EU E-Invoice Validation & Extraction Results",
+  "properties": {
+    "overview": {
+      "type": "string",
+      "title": "Validation Overview (Table)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "dataset": {
+      "type": "string",
+      "title": "Full JSON Dataset (with Line Items & CSV)",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    }
+  }
+}
