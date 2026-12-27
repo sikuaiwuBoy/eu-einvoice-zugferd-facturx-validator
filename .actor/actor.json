@@ -1,0 +1,58 @@
+{
+  "actorSpecification": 1,
+  "name": "eu-einvoice-zugferd-facturx-validator",
+  "title": "EU E-Invoice Validator & Extractor (ZUGFeRD 2.6 / Factur-X 1.10 / XRechnung / Peppol)",
+  "description": "Validate and parse European B2B e-invoices (ZUGFeRD 2.6, Factur-X 1.10, XRechnung 3.x, Peppol BIS 3.0) from raw XML, URLs, or hybrid PDF/A-3 base64 files. Checks 20+ EN 16931 business rules & arithmetic cross-checks, extracts normalized JSON + CSV line items. Built for EU accountants, ERP/n8n workflows, and MCP AI agents.",
+  "version": "1.0",
+  "buildTag": "latest",
+  "input": "./input_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": {
+      "actorSpecification": 1,
+      "title": "EU E-Invoice Validation & Extraction Results",
+      "views": {
+        "overview": {
+          "title": "Validation Overview",
+          "transformation": {
+            "fields": [
+              "source",
+              "isValid",
+              "format",
+              "profile",
+              "syntax",
+              "invoiceNumber",
+              "issueDate",
+              "currency",
+              "sellerName",
+              "buyerName",
+              "grossTotal",
+              "errorCount",
+              "warningCount",
+              "error"
+            ]
+          },
+          "display": {
+            "component": "table",
+            "properties": {
+              "source": { "label": "Source", "format": "text" },
+              "isValid": { "label": "Valid", "format": "boolean" },
+              "format": { "label": "Format", "format": "text" },
+              "profile": { "label": "Profile", "format": "text" },
+              "syntax": { "label": "Syntax", "format": "text" },
+              "invoiceNumber": { "label": "Invoice #", "format": "text" },
+              "issueDate": { "label": "Issue Date", "format": "text" },
+              "currency": { "label": "Currency", "format": "text" },
+              "sellerName": { "label": "Seller", "format": "text" },
+              "buyerName": { "label": "Buyer", "format": "text" },
+              "grossTotal": { "label": "Gross Total", "format": "number" },
+              "errorCount": { "label": "Errors", "format": "number" },
+              "warningCount": { "label": "Warnings", "format": "number" },
+              "error": { "label": "Error", "format": "text" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
