@@ -8,11 +8,11 @@ Built for the **2027 Germany & France B2B e-invoicing mandates**, **accountants*
 
 ## Key Features
 
-- **Hybrid PDF/A-3 Embedded XML Extraction**: Automatically extracts uncompressed or zlib `FlateDecode`-compressed `factur-x.xml` / `zugferd-invoice.xml` payloads directly from PDF/A-3 invoices via URL or Base64.
+- **Multi-Attachment PDF/A-3 Extraction (Separate from Conformance)**: Scans every stream inside PDF/A-3 files (uncompressed or zlib `FlateDecode`) using strict leading XML root-element matching — safely skipping compressed non-invoice XML attachments (even those with nested `<Invoice>` tags) and logging them in `extraction.nonInvoiceXmlRoots`.
 - **20+ EN 16931 & XRechnung Business Rules**:
   - Validates mandatory business terms (`BT-1` invoice #, `BT-2` ISO date, `BT-3` UNTDID 1001 type code, `BT-5` ISO-4217 currency, `BT-27/40/31/32` seller details & VAT/tax ID, `BT-44/55` buyer details).
   - Supports **Strict German XRechnung Mode** (`BR-DE-15`: enforces `BT-10` Buyer Reference / Leitweg-ID).
-  - Verifies **arithmetic cross-checks** (`net + tax == gross`, `gross - prepaid == duePayable`, `sum(lineItems) == lineTotal`, and line-level `qty * unitPrice`).
+  - Verifies **arithmetic & tax cross-checks** (`net + tax == gross`, `gross - prepaid == duePayable`, `BR-CO-14` `sum(taxBreakdown.taxAmount) == taxTotal`, `BR-S-09` `basisAmount * rate == taxAmount`, `sum(lineItems) == lineTotal`, and line-level `qty * unitPrice`).
 - **Normalized JSON + Flat CSV Output**: Extracts `seller`, `buyer`, `totals`, `taxBreakdown`, `lineItems`, and `csvLineItems` regardless of whether input is **UN/CEFACT CII** or **OASIS UBL 2.1**.
 - **Pure Node.js (256 MB RAM)**: Zero headless browser or Java runtime startup overhead.
 
@@ -44,6 +44,8 @@ You can also pass raw XML strings (`{ "xml": "<?xml ...", "source": "inv.xml" }`
 
 ## Example Output Fields
 
+- `extractionStatus` (`EXTRACTED` | `EXTRACTED_MULTIPLE_CANDIDATES` | `DIRECT_XML` | `NO_INVOICE_XML` | `FAILED`) — decoupled from validation so extraction success is never mistaken for EN 16931 conformance.
+- `conformanceStatus` (`PASS` | `FAIL` | `NOT_EVALUATED`) and `extraction` metadata (`inputType`, `streamsScanned`, `xmlStreamsFound`, `invoiceCandidatesFound`, `nonInvoiceXmlRoots`, `encoding`, `selectedRootElement`).
 - `isValid` (`boolean`), `format` (`ZUGFeRD / Factur-X` | `XRechnung` | `Peppol BIS 3.0`), `profile` (`EN 16931 (Comfort)` | `XRechnung 3.0` | `EXTENDED`), `syntax` (`CII` | `UBL`)
 - `invoiceNumber`, `issueDate`, `currency`, `buyerReference`, `sellerName`, `buyerName`, `grossTotal`
 - `totals`, `taxBreakdown[]`, `lineItems[]`, `csvLineItems`

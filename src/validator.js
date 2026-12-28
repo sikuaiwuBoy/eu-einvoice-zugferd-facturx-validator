@@ -10,6 +10,8 @@ const VALID_CURRENCIES = new Set([
     'CAD', 'AUD', 'JPY', 'CNY', 'SGD', 'HKD', 'NZD', 'MXN', 'BRL', 'INR', 'TRY', 'ZAR', 'ILS',
 ]);
 
+const INVOICE_ROOT_NAMES = new Set(['CrossIndustryInvoice', 'Invoice', 'CreditNote']);
+
 const xmlParser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
@@ -63,36 +65,130 @@ function isValidIsoDate(s) {
     return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
-function detectXmlRoot(candidate) {
-    if (!candidate || typeof candidate !== 'string') return false;
-    return (
-        /<(?:[a-zA-Z0-9_-]+:)?CrossIndustryInvoice\b/.test(candidate) ||
-        /<(?:[a-zA-Z0-9_-]+:)?Invoice\b/.test(candidate) ||
-        /<(?:[a-zA-Z0-9_-]+:)?CreditNote\b/.test(candidate)
-    );
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function trimXmlEnvelope(text) {
-    const startDecl = text.indexOf('<?xml');
-    const ciiStart = text.search(/<(?:[a-zA-Z0-9_-]+:)?CrossIndustryInvoice\b/);
-    const invStart = text.search(/<(?:[a-zA-Z0-9_-]+:)?Invoice\b/);
-    const cnStart = text.search(/<(?:[a-zA-Z0-9_-]+:)?CreditNote\b/);
-    const starts = [startDecl, ciiStart, invStart, cnStart].filter((i) => i >= 0);
-    if (!starts.length) return null;
-    const start = Math.min(...starts);
+function extractLeadingXmlRoot(text) {
+    if (!text || typeof text !== 'string') return null;
+    let i = 0;
+    const len = text.length;
+
+    if (text.charCodeAt(0) === 0xFEFF) {
+        i = 1;
+    }
+
+    const skipWs = () => {
+        while (i < len && /\s/.test(text[i])) i += 1;
+    };
+
+    skipWs();
+    if (i >= len || text[i] !== '<') return null;
+
+    while (i < len) {
+        skipWs();
+        if (i >= len || text[i] !== '<') return null;
+
+        if (text.startsWith('<?', i)) {
+            const endPi = text.indexOf('?>', i + 2);
+            if (endPi === -1) return null;
+            i = endPi + 2;
+            continue;
+        }
+
+        if (text.startsWith('<!--', i)) {
+            const endComment = text.indexOf('-->', i + 4);
+            if (endComment === -1) return null;
+            i = endComment + 3;
+            continue;
+        }
+
+        if (text.startsWith('<!DOCTYPE', i) && (i + 9 >= len || /[\s\[>]/.test(text[i + 9]))) {
+            let pos = i + 9;
+            let inSubset = false;
+            let inQuote = null;
+            while (pos < len) {
+                const ch = text[pos];
+                if (inQuote) {
+                    if (ch === inQuote) inQuote = null;
+                } else if (ch === '"' || ch === "'") {
+                    inQuote = ch;
+                } else if (ch === '[') {
+                    inSubset = true;
+                } else if (ch === ']') {
+                    inSubset = false;
+                } else if (ch === '>' && !inSubset) {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            if (pos >= len && text[pos - 1] !== '>') return null;
+            i = pos;
+            continue;
+        }
+
+        const rest = text.slice(i);
+        const match = rest.match(/^<(([a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*))(?=[\s/>])/);
+        if (!match) return null;
+        return {
+            fullTag: match[1],
+            localName: match[3],
+            startOffset: i,
+        };
+    }
+
+    return null;
+}
+
+function trimXmlByRoot(text, rootInfo) {
+    if (!text || !rootInfo) return null;
+    const declIdx = text.indexOf('<?xml');
+    const start = declIdx >= 0 && declIdx < rootInfo.startOffset ? declIdx : rootInfo.startOffset;
     let slice = text.slice(start);
-    const endMatch = slice.match(/<\/(?:[a-zA-Z0-9_-]+:)?(?:CrossIndustryInvoice|Invoice|CreditNote)\s*>/);
-    if (endMatch && endMatch.index !== undefined) {
-        slice = slice.slice(0, endMatch.index + endMatch[0].length);
+    const closeRe = new RegExp(`</${escapeRegExp(rootInfo.fullTag)}\\s*>`, 'g');
+    let lastMatch = null;
+    let m;
+    while ((m = closeRe.exec(slice)) !== null) {
+        lastMatch = m;
+    }
+    if (lastMatch) {
+        slice = slice.slice(0, lastMatch.index + lastMatch[0].length);
     }
     return slice.trim();
 }
 
-export function extractXmlFromPdfBuffer(buffer) {
-    if (!Buffer.isBuffer(buffer)) return null;
-    const raw = buffer.toString('latin1');
+function isParseableInvoiceXml(xmlString) {
+    try {
+        const parsed = xmlParser.parse(xmlString);
+        return Boolean(parsed && (parsed.CrossIndustryInvoice || parsed.Invoice || parsed.CreditNote));
+    } catch {
+        return false;
+    }
+}
 
-    // 1. Check FlateDecode / generic PDF stream blocks
+export function extractInvoiceXmlFromPdf(buffer) {
+    const emptyResult = {
+        xml: null,
+        status: 'NO_INVOICE_XML',
+        inputType: 'pdf',
+        streamsScanned: 0,
+        xmlStreamsFound: 0,
+        invoiceCandidatesFound: 0,
+        nonInvoiceXmlRoots: [],
+        encoding: null,
+        selectedRootElement: null,
+        warnings: [],
+    };
+    if (!Buffer.isBuffer(buffer)) return emptyResult;
+
+    const raw = buffer.toString('latin1');
+    let streamsScanned = 0;
+    let xmlStreamsFound = 0;
+    const nonInvoiceXmlRoots = [];
+    const candidates = [];
+
+    // 1. Scan every PDF stream ... endstream block (do not stop on first match)
     let searchIdx = 0;
     while (searchIdx < raw.length) {
         const sIdx = raw.indexOf('stream', searchIdx);
@@ -114,43 +210,152 @@ export function extractXmlFromPdfBuffer(buffer) {
             dataEnd -= 1;
         }
 
+        const streamIndex = streamsScanned;
+        streamsScanned += 1;
         const chunk = buffer.subarray(dataStart, dataEnd);
-        // Try raw text first
+
+        let decoded = null;
+        let encoding = null;
+        let rootInfo = null;
+
+        // Try raw UTF-8 text first
         const chunkText = chunk.toString('utf8');
-        if (detectXmlRoot(chunkText)) {
-            const cleaned = trimXmlEnvelope(chunkText);
-            if (cleaned) return cleaned;
-        }
-        // Try zlib inflate (FlateDecode)
-        if (chunk.length > 4) {
+        const rawRoot = extractLeadingXmlRoot(chunkText);
+        if (rawRoot) {
+            decoded = chunkText;
+            encoding = 'raw';
+            rootInfo = rawRoot;
+        } else if (chunk.length > 4) {
+            // Try zlib inflate (FlateDecode)
             try {
                 const inflated = zlib.inflateSync(chunk).toString('utf8');
-                if (detectXmlRoot(inflated)) {
-                    const cleaned = trimXmlEnvelope(inflated);
-                    if (cleaned) return cleaned;
+                const inflatedRoot = extractLeadingXmlRoot(inflated);
+                if (inflatedRoot) {
+                    decoded = inflated;
+                    encoding = 'FlateDecode';
+                    rootInfo = inflatedRoot;
                 }
             } catch {
                 // Not a zlib stream, try raw inflate fallback
                 try {
                     const inflatedRaw = zlib.inflateRawSync(chunk).toString('utf8');
-                    if (detectXmlRoot(inflatedRaw)) {
-                        const cleaned = trimXmlEnvelope(inflatedRaw);
-                        if (cleaned) return cleaned;
+                    const inflatedRawRoot = extractLeadingXmlRoot(inflatedRaw);
+                    if (inflatedRawRoot) {
+                        decoded = inflatedRaw;
+                        encoding = 'FlateDecode-raw';
+                        rootInfo = inflatedRawRoot;
                     }
                 } catch {
                     // Ignore non-deflate streams (images, fonts, etc.)
                 }
             }
         }
+
+        if (rootInfo && decoded) {
+            xmlStreamsFound += 1;
+            if (INVOICE_ROOT_NAMES.has(rootInfo.localName)) {
+                const trimmed = trimXmlByRoot(decoded, rootInfo);
+                if (trimmed && isParseableInvoiceXml(trimmed)) {
+                    candidates.push({
+                        streamIndex,
+                        encoding,
+                        rootElement: rootInfo.localName,
+                        hasGuideline: /GuidelineSpecifiedDocumentContextParameter|CustomizationID/.test(trimmed),
+                        xml: trimmed,
+                    });
+                } else {
+                    nonInvoiceXmlRoots.push(rootInfo.localName);
+                }
+            } else {
+                nonInvoiceXmlRoots.push(rootInfo.localName);
+            }
+        }
+
         searchIdx = eIdx + 9;
     }
 
-    // 2. Fallback: raw uncompressed XML anywhere in file
-    const utf8 = buffer.toString('utf8');
-    if (detectXmlRoot(utf8)) {
-        return trimXmlEnvelope(utf8);
+    if (candidates.length === 1) {
+        const selected = candidates[0];
+        return {
+            xml: selected.xml,
+            status: 'EXTRACTED',
+            inputType: 'pdf',
+            streamsScanned,
+            xmlStreamsFound,
+            invoiceCandidatesFound: 1,
+            nonInvoiceXmlRoots,
+            encoding: selected.encoding,
+            selectedRootElement: selected.rootElement,
+            warnings: [],
+        };
     }
-    return null;
+
+    if (candidates.length > 1) {
+        const selected = candidates.find((c) => c.hasGuideline) || candidates[0];
+        return {
+            xml: selected.xml,
+            status: 'EXTRACTED_MULTIPLE_CANDIDATES',
+            inputType: 'pdf',
+            streamsScanned,
+            xmlStreamsFound,
+            invoiceCandidatesFound: candidates.length,
+            nonInvoiceXmlRoots,
+            encoding: selected.encoding,
+            selectedRootElement: selected.rootElement,
+            warnings: [
+                {
+                    ruleId: 'EXT-MULTI-INVOICE',
+                    field: 'extraction',
+                    message: `Found ${candidates.length} embedded invoice XML streams in PDF; selected stream #${selected.streamIndex} (${selected.rootElement}).`,
+                },
+            ],
+        };
+    }
+
+    // 2. Fallback: scan standalone <?xml blocks in raw UTF-8 text outside PDF streams
+    const utf8 = buffer.toString('utf8');
+    let xmlSearchIdx = 0;
+    while (xmlSearchIdx < utf8.length) {
+        const idx = utf8.indexOf('<?xml', xmlSearchIdx);
+        if (idx === -1) break;
+        const slice = utf8.slice(idx);
+        const rootInfo = extractLeadingXmlRoot(slice);
+        if (rootInfo && INVOICE_ROOT_NAMES.has(rootInfo.localName)) {
+            const trimmed = trimXmlByRoot(slice, rootInfo);
+            if (trimmed && isParseableInvoiceXml(trimmed)) {
+                return {
+                    xml: trimmed,
+                    status: 'EXTRACTED',
+                    inputType: 'pdf',
+                    streamsScanned,
+                    xmlStreamsFound,
+                    invoiceCandidatesFound: 1,
+                    nonInvoiceXmlRoots,
+                    encoding: 'raw-fallback',
+                    selectedRootElement: rootInfo.localName,
+                    warnings: [],
+                };
+            }
+        }
+        xmlSearchIdx = idx + 5;
+    }
+
+    return {
+        xml: null,
+        status: 'NO_INVOICE_XML',
+        inputType: 'pdf',
+        streamsScanned,
+        xmlStreamsFound,
+        invoiceCandidatesFound: 0,
+        nonInvoiceXmlRoots,
+        encoding: null,
+        selectedRootElement: null,
+        warnings: [],
+    };
+}
+
+export function extractXmlFromPdfBuffer(buffer) {
+    return extractInvoiceXmlFromPdf(buffer).xml;
 }
 
 function classifyProfile(guidelineId, syntax) {
@@ -354,17 +559,60 @@ function extractUbl(root, rootName) {
     };
 }
 
+function buildExtractionMeta(extraction, defaultStatus = 'DIRECT_XML', defaultInputType = 'xml') {
+    if (!extraction) {
+        return {
+            status: defaultStatus,
+            inputType: defaultInputType,
+            streamsScanned: 0,
+            xmlStreamsFound: 0,
+            invoiceCandidatesFound: 0,
+            nonInvoiceXmlRoots: [],
+            encoding: null,
+            selectedRootElement: null,
+        };
+    }
+    return {
+        status: extraction.status || defaultStatus,
+        inputType: extraction.inputType || defaultInputType,
+        streamsScanned: extraction.streamsScanned ?? 0,
+        xmlStreamsFound: extraction.xmlStreamsFound ?? 0,
+        invoiceCandidatesFound: extraction.invoiceCandidatesFound ?? 0,
+        nonInvoiceXmlRoots: Array.isArray(extraction.nonInvoiceXmlRoots) ? extraction.nonInvoiceXmlRoots : [],
+        encoding: extraction.encoding ?? null,
+        selectedRootElement: extraction.selectedRootElement ?? null,
+    };
+}
+
 export function validateInvoiceXml(xmlString, options = {}) {
-    const { strictXRechnung = false, includeLineItems = true, source = 'inline.xml' } = options;
+    const { strictXRechnung = false, includeLineItems = true, source = 'inline.xml', extraction = null } = options;
+    const failedExtractionMeta = buildExtractionMeta(extraction, 'FAILED', 'xml');
+
     if (!xmlString || typeof xmlString !== 'string' || !xmlString.trim()) {
-        return { source, isValid: false, error: 'Empty XML input', validatedAt: new Date().toISOString() };
+        return {
+            source,
+            isValid: false,
+            extractionStatus: failedExtractionMeta.status,
+            conformanceStatus: 'NOT_EVALUATED',
+            extraction: failedExtractionMeta,
+            error: 'Empty XML input',
+            validatedAt: new Date().toISOString(),
+        };
     }
 
     let parsed;
     try {
         parsed = xmlParser.parse(xmlString);
     } catch (err) {
-        return { source, isValid: false, error: `Malformed XML: ${err?.message || err}`, validatedAt: new Date().toISOString() };
+        return {
+            source,
+            isValid: false,
+            extractionStatus: failedExtractionMeta.status,
+            conformanceStatus: 'NOT_EVALUATED',
+            extraction: failedExtractionMeta,
+            error: `Malformed XML: ${err?.message || err}`,
+            validatedAt: new Date().toISOString(),
+        };
     }
 
     let data;
@@ -378,14 +626,21 @@ export function validateInvoiceXml(xmlString, options = {}) {
         return {
             source,
             isValid: false,
+            extractionStatus: failedExtractionMeta.status,
+            conformanceStatus: 'NOT_EVALUATED',
+            extraction: failedExtractionMeta,
             error: 'Unsupported XML root element (expected CrossIndustryInvoice, Invoice, or CreditNote)',
             validatedAt: new Date().toISOString(),
         };
     }
 
+    const extractionMeta = buildExtractionMeta(extraction, 'DIRECT_XML', 'xml');
     const { format, profile, isXRechnung } = classifyProfile(data.guidelineId, data.syntax);
     const errors = [];
     const warnings = [];
+    if (Array.isArray(extraction?.warnings) && extraction.warnings.length > 0) {
+        warnings.push(...extraction.warnings);
+    }
     const addErr = (ruleId, field, message) => errors.push({ ruleId, field, message });
     const addWarn = (ruleId, field, message) => warnings.push({ ruleId, field, message });
 
@@ -433,6 +688,25 @@ export function validateInvoiceXml(xmlString, options = {}) {
         }
     }
 
+    // Tax breakdown arithmetic cross-checks (EN 16931 BR-CO-14 & BR-S-09)
+    if (data.taxBreakdown.length > 0) {
+        const hasAnyTaxAmount = data.taxBreakdown.some((tb) => tb.taxAmount !== null);
+        if (t.taxTotal !== null && hasAnyTaxAmount) {
+            const breakdownTaxSum = round2(data.taxBreakdown.reduce((acc, tb) => acc + (tb.taxAmount || 0), 0));
+            if (!approxEq(breakdownTaxSum, t.taxTotal)) {
+                addErr('BR-CO-14', 'totals.taxTotal', `Arithmetic mismatch: sum of taxBreakdown taxAmount (${breakdownTaxSum}) does not match header taxTotal (${t.taxTotal}).`);
+            }
+        }
+        data.taxBreakdown.forEach((tb, idx) => {
+            if (tb.basisAmount !== null && tb.rate !== null && tb.taxAmount !== null) {
+                const expectedTax = round2((tb.basisAmount * tb.rate) / 100);
+                if (!approxEq(expectedTax, tb.taxAmount)) {
+                    addErr('BR-S-09', `taxBreakdown[${idx}]`, `Tax calculation mismatch: basisAmount (${tb.basisAmount}) * rate (${tb.rate}%) = ${expectedTax}, expected taxAmount ${tb.taxAmount}.`);
+                }
+            }
+        });
+    }
+
     // Line items cross-check
     if (data.lineItems.length > 0) {
         const lineSum = round2(data.lineItems.reduce((acc, it) => acc + (it.lineTotal || 0), 0));
@@ -451,9 +725,13 @@ export function validateInvoiceXml(xmlString, options = {}) {
         addWarn('BR-16', 'lineItems', 'No invoice line items present (expected for EN 16931 / EXTENDED / XRechnung).');
     }
 
+    const conformanceStatus = errors.length === 0 ? 'PASS' : 'FAIL';
     const result = {
         source,
-        isValid: errors.length === 0,
+        isValid: conformanceStatus === 'PASS',
+        extractionStatus: extractionMeta.status,
+        conformanceStatus,
+        extraction: extractionMeta,
         format,
         profile,
         syntax: data.syntax,
@@ -521,45 +799,95 @@ export async function processInvoiceEntry(entry, options = {}) {
             if (trimmed.startsWith('<')) {
                 return validateInvoiceXml(trimmed, { strictXRechnung, includeLineItems, source: 'inline.xml' });
             }
-            return { source: trimmed.slice(0, 40), isValid: false, error: 'String entry must be an HTTP/HTTPS URL or raw XML string.', validatedAt: new Date().toISOString() };
+            return {
+                source: trimmed.slice(0, 40),
+                isValid: false,
+                extractionStatus: 'FAILED',
+                conformanceStatus: 'NOT_EVALUATED',
+                error: 'String entry must be an HTTP/HTTPS URL or raw XML string.',
+                validatedAt: new Date().toISOString(),
+            };
         }
 
         if (!entry || typeof entry !== 'object') {
-            return { source: 'unknown', isValid: false, error: 'Invalid invoice entry.', validatedAt: new Date().toISOString() };
+            return {
+                source: 'unknown',
+                isValid: false,
+                extractionStatus: 'FAILED',
+                conformanceStatus: 'NOT_EVALUATED',
+                error: 'Invalid invoice entry.',
+                validatedAt: new Date().toISOString(),
+            };
         }
 
         const source = String(entry.source || entry.url || 'inline-invoice').trim();
         let xmlString = null;
+        let extraction = null;
 
         if (entry.xml) {
             xmlString = String(entry.xml);
         } else if (entry.pdfBase64) {
             const cleanB64 = String(entry.pdfBase64).replace(/^data:application\/pdf;base64,/i, '').trim();
             const pdfBuf = Buffer.from(cleanB64, 'base64');
-            xmlString = extractXmlFromPdfBuffer(pdfBuf);
-            if (!xmlString) {
-                return { source, isValid: false, error: 'No embedded ZUGFeRD / Factur-X / CrossIndustryInvoice XML found in PDF/A-3 buffer.', validatedAt: new Date().toISOString() };
+            const ext = extractInvoiceXmlFromPdf(pdfBuf);
+            if (!ext.xml) {
+                const extra = ext.nonInvoiceXmlRoots.length > 0
+                    ? ` (found ${ext.nonInvoiceXmlRoots.length} non-invoice XML stream${ext.nonInvoiceXmlRoots.length > 1 ? 's' : ''}: ${ext.nonInvoiceXmlRoots.join(', ')})`
+                    : '';
+                return {
+                    source,
+                    isValid: false,
+                    extractionStatus: 'NO_INVOICE_XML',
+                    conformanceStatus: 'NOT_EVALUATED',
+                    extraction: buildExtractionMeta(ext, 'NO_INVOICE_XML', 'pdf'),
+                    error: `No embedded ZUGFeRD / Factur-X / CrossIndustryInvoice XML found in PDF/A-3 buffer${extra}.`,
+                    validatedAt: new Date().toISOString(),
+                };
             }
+            xmlString = ext.xml;
+            extraction = ext;
         } else if (entry.url) {
             const { buffer, contentType } = await fetchBufferWithTimeout(entry.url, timeoutMs);
             const looksPdf = contentType.includes('pdf') || entry.url.toLowerCase().endsWith('.pdf') || buffer.subarray(0, 5).toString('latin1') === '%PDF-';
             if (looksPdf) {
-                xmlString = extractXmlFromPdfBuffer(buffer);
-                if (!xmlString) {
-                    return { source, isValid: false, error: 'Downloaded PDF does not contain an embedded ZUGFeRD / Factur-X XML invoice.', validatedAt: new Date().toISOString() };
+                const ext = extractInvoiceXmlFromPdf(buffer);
+                if (!ext.xml) {
+                    const extra = ext.nonInvoiceXmlRoots.length > 0
+                        ? ` (found ${ext.nonInvoiceXmlRoots.length} non-invoice XML stream${ext.nonInvoiceXmlRoots.length > 1 ? 's' : ''}: ${ext.nonInvoiceXmlRoots.join(', ')})`
+                        : '';
+                    return {
+                        source,
+                        isValid: false,
+                        extractionStatus: 'NO_INVOICE_XML',
+                        conformanceStatus: 'NOT_EVALUATED',
+                        extraction: buildExtractionMeta(ext, 'NO_INVOICE_XML', 'pdf'),
+                        error: `Downloaded PDF does not contain an embedded ZUGFeRD / Factur-X XML invoice${extra}.`,
+                        validatedAt: new Date().toISOString(),
+                    };
                 }
+                xmlString = ext.xml;
+                extraction = ext;
             } else {
                 xmlString = buffer.toString('utf8');
             }
         } else {
-            return { source, isValid: false, error: 'Provide one of: xml, pdfBase64, or url.', validatedAt: new Date().toISOString() };
+            return {
+                source,
+                isValid: false,
+                extractionStatus: 'FAILED',
+                conformanceStatus: 'NOT_EVALUATED',
+                error: 'Provide one of: xml, pdfBase64, or url.',
+                validatedAt: new Date().toISOString(),
+            };
         }
 
-        return validateInvoiceXml(xmlString, { strictXRechnung, includeLineItems, source });
+        return validateInvoiceXml(xmlString, { strictXRechnung, includeLineItems, source, extraction });
     } catch (err) {
         return {
             source: typeof entry === 'object' && entry ? String(entry.source || entry.url || 'invoice') : 'invoice',
             isValid: false,
+            extractionStatus: 'FAILED',
+            conformanceStatus: 'NOT_EVALUATED',
             error: err?.name === 'AbortError' ? `Timeout after ${timeoutSecs}s` : String(err?.message || err),
             validatedAt: new Date().toISOString(),
         };

@@ -1,7 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { extractXmlFromPdfBuffer, validateInvoiceXml, processInvoiceEntry } from '../src/validator.js';
+import {
+    extractInvoiceXmlFromPdf,
+    extractXmlFromPdfBuffer,
+    validateInvoiceXml,
+    processInvoiceEntry,
+} from '../src/validator.js';
+
+function buildSyntheticPdf(streams) {
+    const parts = [Buffer.from('%PDF-1.7\n', 'latin1')];
+    streams.forEach((s, idx) => {
+        const header = s.filter
+            ? `${idx + 1} 0 obj\n<< /Filter /${s.filter} >>\nstream\n`
+            : `${idx + 1} 0 obj\n<< /Length ${s.data.length} >>\nstream\n`;
+        parts.push(Buffer.from(header, 'latin1'));
+        parts.push(s.data);
+        parts.push(Buffer.from('\nendstream\nendobj\n', 'latin1'));
+    });
+    parts.push(Buffer.from('%%EOF\n', 'latin1'));
+    return Buffer.concat(parts);
+}
 
 const VALID_CII_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
@@ -154,4 +173,92 @@ test('catches missing Seller VAT, invalid currency, missing BT-10 (strict), and 
     assert.ok(rules.has('BR-05-ISO'), 'Expected invalid currency error');
     assert.ok(rules.has('BR-DE-15'), 'Expected missing BT-10 error in strict mode');
     assert.ok(rules.has('BR-CO-15'), 'Expected arithmetic mismatch error');
+});
+
+test('PDF with multiple attachments skips non-XML and non-invoice XML streams', async () => {
+    const nonXmlStream = zlib.deflateSync(Buffer.from('BT /F1 12 Tf (Hello PDF page) Tj ET', 'utf8'));
+    const orderMetadataXml = zlib.deflateSync(
+        Buffer.from('<?xml version="1.0" encoding="UTF-8"?><OrderMetadata><Invoice>REF-999</Invoice></OrderMetadata>', 'utf8')
+    );
+    const xmpStream = Buffer.from(
+        '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>',
+        'utf8'
+    );
+    const invoiceStream = zlib.deflateSync(Buffer.from(VALID_CII_XML, 'utf8'));
+
+    const pdfBuf = buildSyntheticPdf([
+        { filter: 'FlateDecode', data: nonXmlStream },
+        { filter: 'FlateDecode', data: orderMetadataXml },
+        { data: xmpStream },
+        { filter: 'FlateDecode', data: invoiceStream },
+    ]);
+
+    const res = await processInvoiceEntry({ pdfBase64: pdfBuf.toString('base64'), source: 'multi.pdf' });
+    assert.equal(res.extractionStatus, 'EXTRACTED');
+    assert.equal(res.conformanceStatus, 'PASS');
+    assert.equal(res.isValid, true);
+    assert.equal(res.error, null);
+    assert.equal(res.invoiceNumber, '00421-2027');
+    assert.equal(res.extraction.streamsScanned, 4);
+    assert.equal(res.extraction.xmlStreamsFound, 3);
+    assert.equal(res.extraction.invoiceCandidatesFound, 1);
+    assert.deepEqual(res.extraction.nonInvoiceXmlRoots, ['OrderMetadata', 'xmpmeta']);
+});
+
+test('PDF with compressed non-invoice XML stream only is not falsely extracted', async () => {
+    const archiveXml = zlib.deflateSync(
+        Buffer.from('<?xml version="1.0" encoding="UTF-8"?><OrderArchive><Invoice>REF-1</Invoice></OrderArchive>', 'utf8')
+    );
+    const pdfBuf = buildSyntheticPdf([
+        { filter: 'FlateDecode', data: archiveXml },
+    ]);
+
+    assert.equal(extractXmlFromPdfBuffer(pdfBuf), null);
+    const ext = extractInvoiceXmlFromPdf(pdfBuf);
+    assert.equal(ext.status, 'NO_INVOICE_XML');
+    assert.deepEqual(ext.nonInvoiceXmlRoots, ['OrderArchive']);
+
+    const res = await processInvoiceEntry({ pdfBase64: pdfBuf.toString('base64'), source: 'archive.pdf' });
+    assert.equal(res.extractionStatus, 'NO_INVOICE_XML');
+    assert.equal(res.conformanceStatus, 'NOT_EVALUATED');
+    assert.equal(res.isValid, false);
+    assert.ok(res.error && res.error.includes('OrderArchive'));
+    assert.deepEqual(res.extraction.nonInvoiceXmlRoots, ['OrderArchive']);
+});
+
+test('PDF with validly extracted invoice that fails totals & tax business rules separates extraction from conformance', async () => {
+    const badTotalsXml = VALID_CII_XML
+        .replace('<ram:GrandTotalAmount>595.00</ram:GrandTotalAmount>', '<ram:GrandTotalAmount>610.00</ram:GrandTotalAmount>')
+        .replace('<ram:CalculatedAmount>95.00</ram:CalculatedAmount>', '<ram:CalculatedAmount>90.00</ram:CalculatedAmount>');
+    const pdfBuf = buildSyntheticPdf([
+        { filter: 'FlateDecode', data: zlib.deflateSync(Buffer.from(badTotalsXml, 'utf8')) },
+    ]);
+
+    const res = await processInvoiceEntry({ pdfBase64: pdfBuf.toString('base64'), source: 'bad-totals.pdf' });
+    assert.equal(res.extractionStatus, 'EXTRACTED');
+    assert.equal(res.error, null);
+    assert.equal(res.conformanceStatus, 'FAIL');
+    assert.equal(res.isValid, false);
+    const rules = new Set(res.errors.map((e) => e.ruleId));
+    assert.ok(rules.has('BR-CO-15'), 'Expected BR-CO-15 gross total mismatch');
+    assert.ok(rules.has('BR-CO-14'), 'Expected BR-CO-14 tax total mismatch');
+    assert.ok(rules.has('BR-S-09'), 'Expected BR-S-09 tax calculation mismatch');
+});
+
+test('PDF with multiple embedded invoice XML attachments prefers guideline-bearing invoice and warns', async () => {
+    const minimalUblNoGuideline = VALID_UBL_XRECHNUNG.replace(
+        /<cbc:CustomizationID>[\s\S]*?<\/cbc:CustomizationID>/,
+        ''
+    );
+    const pdfBuf = buildSyntheticPdf([
+        { filter: 'FlateDecode', data: zlib.deflateSync(Buffer.from(minimalUblNoGuideline, 'utf8')) },
+        { filter: 'FlateDecode', data: zlib.deflateSync(Buffer.from(VALID_CII_XML, 'utf8')) },
+    ]);
+
+    const res = await processInvoiceEntry({ pdfBase64: pdfBuf.toString('base64'), source: 'two-invoices.pdf' });
+    assert.equal(res.extractionStatus, 'EXTRACTED_MULTIPLE_CANDIDATES');
+    assert.equal(res.extraction.invoiceCandidatesFound, 2);
+    assert.equal(res.invoiceNumber, '00421-2027');
+    assert.equal(res.conformanceStatus, 'PASS');
+    assert.ok(res.warnings.some((w) => w.ruleId === 'EXT-MULTI-INVOICE'));
 });

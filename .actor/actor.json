@@ -1,7 +1,7 @@
 {
   "actorSpecification": 1,
   "name": "eu-einvoice-zugferd-facturx-validator",
-  "title": "EU E-Invoice Validator & Extractor (ZUGFeRD 2.6 / Factur-X 1.10 / XRechnung / Peppol)",
+  "title": "EU E-Invoice Validator (ZUGFeRD 2.6 / Factur-X / XRechnung)",
   "description": "Validate and parse European B2B e-invoices (ZUGFeRD 2.6, Factur-X 1.10, XRechnung 3.x, Peppol BIS 3.0) from raw XML, URLs, or hybrid PDF/A-3 base64 files. Checks 20+ EN 16931 business rules & arithmetic cross-checks, extracts normalized JSON + CSV line items. Built for EU accountants, ERP/n8n workflows, and MCP AI agents.",
   "version": "1.0",
   "buildTag": "latest",
@@ -19,6 +19,8 @@
             "fields": [
               "source",
               "isValid",
+              "extractionStatus",
+              "conformanceStatus",
               "format",
               "profile",
               "syntax",
@@ -38,6 +40,8 @@
             "properties": {
               "source": { "label": "Source", "format": "text" },
               "isValid": { "label": "Valid", "format": "boolean" },
+              "extractionStatus": { "label": "Extraction", "format": "text" },
+              "conformanceStatus": { "label": "Conformance", "format": "text" },
               "format": { "label": "Format", "format": "text" },
               "profile": { "label": "Profile", "format": "text" },
               "syntax": { "label": "Syntax", "format": "text" },

@@ -1,6 +1,6 @@
 {
   "name": "eu-einvoice-zugferd-facturx-validator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Validate and extract structured JSON + CSV line items from European e-invoices: ZUGFeRD 2.6, Factur-X 1.10, XRechnung 3.x, Peppol BIS 3.0, and PDF/A-3 hybrid invoices (zlib FlateDecode embedded XML). Pure Node.js — ultra-fast & low compute cost.",
   "main": "src/main.js",
