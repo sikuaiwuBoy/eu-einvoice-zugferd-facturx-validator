@@ -4,6 +4,8 @@ Validate and extract clean, ERP-ready **JSON + CSV line items** from European B2
 
 Built for the **2027 Germany & France B2B e-invoicing mandates**, **accountants**, **n8n / Make / Zapier workflows**, and **AI agents via Apify MCP Server**.
 
+> **Prefer a zero-upload, GDPR-safe web UI?** Try the 100% browser-local validator at **[packcrop.com/einvoice](https://packcrop.com/einvoice/)** — invoices never leave your device. Technical guide: [ZUGFeRD / Factur-X / XRechnung validation guide](https://packcrop.com/guides/zugferd-facturx-xrechnung-validation-guide/).
+
 ---
 
 ## Key Features
