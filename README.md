@@ -20,10 +20,10 @@ Built for the **2027 Germany & France B2B e-invoicing mandates**, **accountants*
 
 ---
 
-## Transparent Pay-Per-Event Pricing
+## Browser-Local Batch UI & Custom ERP Integration
 
-- **`$0.015` per validated invoice** (`invoice-validated` event).
-- **Zero charge for unreachable URLs, malformed XML, or PDFs without embedded e-invoice XML.**
+- **Free Browser-Local Validator (Zero Upload, GDPR-Safe):** Validate ZUGFeRD 2.6, Factur-X 1.10 & XRechnung 3.0 PDF/A-3 files directly in your browser at **[packcrop.com/einvoice](https://packcrop.com/einvoice/)** (optional `$15` lifetime Batch Pro license for unlimited batch CSV/JSON exports).
+- **Need Custom ERP / DATEV / Odoo / SAP E-Invoice Automation?** Hire our engineering team via Fiverr escrow (starting at `$25`, 24–72h turnaround): **[Fiverr — EU ZUGFeRD / Factur-X / XRechnung Automation](https://www.fiverr.com/s/wbDXyBB)**.
 
 ---
 
